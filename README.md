@@ -60,6 +60,12 @@ GlowBar is a single-file AppKit app (`src/main.swift`) with a built-in IOKit HID
 
 Works with the Litra Glow (tested). The Litra Beam and Beam LX speak the same protocol and are detected with their correct brightness ranges, but I've only tested the Glow.
 
+## Troubleshooting
+
+- **The bulb icon isn't in my menu bar.** On MacBooks with a notch, macOS hides status items that don't fit when the menu bar is crowded. GlowBar is still running; free up space by removing another status item, or use an external display. The icon comes back on its own.
+- **The menu says the light isn't answering.** The light is connected but not responding to commands. Unplug the Litra's USB cable, plug it back in, and hit Check Again.
+- **"No Litra device found" but it's plugged in.** Try a different USB port or cable, and make sure nothing like Logitech G HUB is holding the device exclusively.
+
 ## Credits
 
 - The HID protocol implementation is ported from [timrogers/litra-rs](https://github.com/timrogers/litra-rs) (MIT), which did the real reverse-engineering work. GlowBar is a friendly native button on top of that knowledge.
