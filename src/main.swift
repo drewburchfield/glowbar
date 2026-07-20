@@ -1,23 +1,229 @@
 import AppKit
+import IOKit.hid
 import ServiceManagement
 
-// Homebrew lives at /opt/homebrew on Apple Silicon and /usr/local on Intel.
-// Resolved on every use so installing litra while GlowBar runs is picked up
-// by the next refresh / Check Again.
-func resolveLitraPath() -> String? {
-    ["/opt/homebrew/bin/litra", "/usr/local/bin/litra"]
-        .first { FileManager.default.isExecutableFile(atPath: $0) }
+// MARK: - Litra USB HID driver
+//
+// Native port of the Litra HID protocol from timrogers/litra-rs (MIT).
+// Commands are 20-byte reports: [0x11, 0xff, family, command, args...].
+// Reads are a write followed by an input report echoing the command byte.
+
+let litraVendorID = 0x046d
+let litraUsagePage = 0xff43
+
+enum LitraDeviceType {
+    case glow, beam, beamLX
+
+    init?(productID: Int) {
+        switch productID {
+        case 0xc900: self = .glow
+        case 0xc901, 0xb901: self = .beam
+        case 0xc903: self = .beamLX
+        default: return nil
+        }
+    }
+
+    // Byte 2 of every message: 0x04 for Glow/Beam, 0x06 for Beam LX.
+    var family: UInt8 { self == .beamLX ? 0x06 : 0x04 }
+    var name: String {
+        switch self {
+        case .glow: return "Litra Glow"
+        case .beam: return "Litra Beam"
+        case .beamLX: return "Litra Beam LX"
+        }
+    }
+    var minLumen: Int { self == .glow ? 20 : 30 }
+    var maxLumen: Int { self == .glow ? 250 : 400 }
+    var minKelvin: Int { 2700 }
+    var maxKelvin: Int { 6500 }
 }
 
+// A dedicated thread runs the CFRunLoop that delivers HID input reports,
+// so reads never depend on the main run loop (which menu tracking blocks).
+final class HIDRunLoopThread {
+    private(set) var runLoop: CFRunLoop!
+
+    init() {
+        let ready = DispatchSemaphore(value: 0)
+        let thread = Thread { [weak self] in
+            self?.runLoop = CFRunLoopGetCurrent()
+            ready.signal()
+            // Keep the run loop alive with a port it can wait on.
+            RunLoop.current.add(NSMachPort(), forMode: .default)
+            while true {
+                RunLoop.current.run(mode: .default, before: .distantFuture)
+            }
+        }
+        thread.name = "glowbar.hid"
+        thread.start()
+        ready.wait()
+    }
+}
+
+final class DeviceIO {
+    let device: IOHIDDevice
+    let type: LitraDeviceType
+    let reportBuffer: UnsafeMutablePointer<UInt8>
+    let reportBufferSize = 64
+
+    private let condition = NSCondition()
+    private var response: [UInt8]?
+
+    init(device: IOHIDDevice, type: LitraDeviceType) {
+        self.device = device
+        self.type = type
+        self.reportBuffer = .allocate(capacity: reportBufferSize)
+
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDDeviceRegisterInputReportCallback(
+            device, reportBuffer, reportBufferSize,
+            { context, result, _, _, _, report, reportLength in
+                guard result == kIOReturnSuccess, let context else { return }
+                let io = Unmanaged<DeviceIO>.fromOpaque(context).takeUnretainedValue()
+                io.deliver(Array(UnsafeBufferPointer(start: report, count: reportLength)))
+            },
+            context)
+    }
+
+    private func deliver(_ bytes: [UInt8]) {
+        condition.lock()
+        response = bytes
+        condition.signal()
+        condition.unlock()
+    }
+
+    func write(_ message: [UInt8]) -> Bool {
+        message.withUnsafeBufferPointer { buf in
+            IOHIDDeviceSetReport(
+                device, kIOHIDReportTypeOutput, CFIndex(message[0]),
+                buf.baseAddress!, message.count) == kIOReturnSuccess
+        }
+    }
+
+    private func message(_ command: UInt8, _ arg1: UInt8 = 0, _ arg2: UInt8 = 0) -> [UInt8] {
+        var m = [UInt8](repeating: 0, count: 20)
+        m[0] = 0x11; m[1] = 0xff; m[2] = type.family; m[3] = command
+        m[4] = arg1; m[5] = arg2
+        return m
+    }
+
+    // Input reports may or may not include the leading report ID depending on
+    // the HID stack's framing; normalize to (command, high, low).
+    private func parse(_ bytes: [UInt8]) -> (command: UInt8, high: UInt8, low: UInt8)? {
+        if bytes.count >= 6, bytes[0] == 0x11, bytes[1] == 0xff {
+            return (bytes[3], bytes[4], bytes[5])
+        }
+        if bytes.count >= 5, bytes[0] == 0xff {
+            return (bytes[2], bytes[3], bytes[4])
+        }
+        return nil
+    }
+
+    // Send a query and wait for the input report that echoes its command byte,
+    // skipping unrelated reports (e.g. the device announcing a physical
+    // button press).
+    func query(_ command: UInt8) -> (high: UInt8, low: UInt8)? {
+        condition.lock()
+        defer { condition.unlock() }
+        response = nil
+        guard write(message(command)) else { return nil }
+        let deadline = Date(timeIntervalSinceNow: 2.0)
+        while true {
+            if let bytes = response {
+                response = nil
+                if let parsed = parse(bytes), parsed.command == command {
+                    return (parsed.high, parsed.low)
+                }
+            }
+            if !condition.wait(until: deadline) { return nil }
+        }
+    }
+
+    // MARK: Protocol commands
+
+    func isOn() -> Bool? {
+        query(0x01).map { $0.high == 1 }
+    }
+
+    func setOn(_ on: Bool) -> Bool {
+        write(message(0x1c, on ? 1 : 0))
+    }
+
+    func brightnessLumen() -> Int? {
+        query(0x31).map { Int($0.high) * 256 + Int($0.low) }
+    }
+
+    func setBrightnessLumen(_ lumen: Int) -> Bool {
+        let clamped = min(type.maxLumen, max(type.minLumen, lumen))
+        return write(message(0x4c, UInt8(clamped >> 8), UInt8(clamped & 0xff)))
+    }
+
+    func temperatureKelvin() -> Int? {
+        query(0x81).map { Int($0.high) * 256 + Int($0.low) }
+    }
+
+    func setTemperatureKelvin(_ kelvin: Int) -> Bool {
+        let snapped = min(type.maxKelvin, max(type.minKelvin, (kelvin / 100) * 100))
+        return write(message(0x9c, UInt8(snapped >> 8), UInt8(snapped & 0xff)))
+    }
+}
+
+final class LitraManager {
+    private let manager: IOHIDManager
+    private let hidThread = HIDRunLoopThread()
+    private var ioCache: [ObjectIdentifier: DeviceIO] = [:]
+
+    init() {
+        manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        IOHIDManagerSetDeviceMatching(manager, [
+            kIOHIDVendorIDKey: litraVendorID,
+            kIOHIDDeviceUsagePageKey: litraUsagePage,
+        ] as CFDictionary)
+        IOHIDManagerScheduleWithRunLoop(manager, hidThread.runLoop, CFRunLoopMode.defaultMode.rawValue)
+        let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        if result != kIOReturnSuccess {
+            NSLog("GlowBar: IOHIDManagerOpen failed: 0x%08x", result)
+        }
+    }
+
+    // First connected Litra device, opening IO for it if needed.
+    func firstDevice() -> DeviceIO? {
+        let devices = (IOHIDManagerCopyDevices(manager) as NSSet? ?? [])
+            .compactMap { item -> IOHIDDevice? in
+                let obj = item as AnyObject
+                guard CFGetTypeID(obj) == IOHIDDeviceGetTypeID() else { return nil }
+                return (obj as! IOHIDDevice)
+            }
+        var current = Set<ObjectIdentifier>()
+        var found: DeviceIO?
+        for device in devices {
+            guard let productID = IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? Int,
+                  let type = LitraDeviceType(productID: productID) else { continue }
+            let key = ObjectIdentifier(device)
+            current.insert(key)
+            let io = ioCache[key] ?? {
+                let io = DeviceIO(device: device, type: type)
+                ioCache[key] = io
+                return io
+            }()
+            if found == nil { found = io }
+        }
+        ioCache = ioCache.filter { current.contains($0.key) }
+        return found
+    }
+}
+
+// MARK: - App state
+
 enum LitraAvailability {
-    case ok          // CLI ran, device present
-    case noDevice    // CLI ran, no light plugged in
-    case cliMissing  // litra binary not installed
-    case cliError    // CLI present but failed or returned unusable output
+    case ok          // device present and answering
+    case noDevice    // no light plugged in
+    case hidError    // device present but not answering
 }
 
 struct LitraState {
-    var availability = LitraAvailability.cliMissing
+    var availability = LitraAvailability.noDevice
+    var deviceName = "Litra"
     var isOn = false
     var brightnessLumen = 0
     var minLumen = 20
@@ -33,104 +239,34 @@ struct LitraState {
     }
 }
 
-struct CommandResult {
-    let succeeded: Bool
-    let stdout: String
-}
-
-@discardableResult
-func litra(_ args: [String]) -> CommandResult {
-    guard let path = resolveLitraPath() else {
-        return CommandResult(succeeded: false, stdout: "")
-    }
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: path)
-    p.arguments = args
-    let out = Pipe()
-    let err = Pipe()
-    p.standardOutput = out
-    p.standardError = err
-
-    let exited = DispatchSemaphore(value: 0)
-    p.terminationHandler = { _ in exited.signal() }
-
-    do {
-        try p.run()
-    } catch {
-        NSLog("GlowBar: cannot run \(path): \(error)")
-        return CommandResult(succeeded: false, stdout: "")
-    }
-
-    // Drain both pipes off-thread so a chatty child can't fill a pipe buffer
-    // and wedge us waiting on a process that is itself blocked on write().
-    final class Box { var data = Data() }
-    let outBox = Box()
-    let errBox = Box()
-    let io = DispatchGroup()
-    io.enter()
-    DispatchQueue.global().async {
-        outBox.data = out.fileHandleForReading.readDataToEndOfFile()
-        io.leave()
-    }
-    io.enter()
-    DispatchQueue.global().async {
-        errBox.data = err.fileHandleForReading.readDataToEndOfFile()
-        io.leave()
-    }
-
-    if exited.wait(timeout: .now() + 10) == .timedOut {
-        NSLog("GlowBar: litra \(args.joined(separator: " ")) timed out; terminating")
-        p.terminate()
-        if exited.wait(timeout: .now() + 2) == .timedOut {
-            kill(p.processIdentifier, SIGKILL)
-            _ = exited.wait(timeout: .now() + 2)
-        }
-    }
-    io.wait()
-
-    let stdout = String(data: outBox.data, encoding: .utf8) ?? ""
-    guard p.terminationStatus == 0 else {
-        let stderr = String(data: errBox.data, encoding: .utf8) ?? ""
-        NSLog("GlowBar: litra \(args.joined(separator: " ")) exited \(p.terminationStatus): \(stderr)")
-        return CommandResult(succeeded: false, stdout: stdout)
-    }
-    return CommandResult(succeeded: true, stdout: stdout)
-}
+let litraManager = LitraManager()
 
 func fetchState() -> LitraState {
     var s = LitraState()
-    guard resolveLitraPath() != nil else {
-        s.availability = .cliMissing
-        return s
-    }
-    let result = litra(["devices", "--json"])
-    guard result.succeeded,
-          let data = result.stdout.data(using: .utf8),
-          let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else {
-        s.availability = .cliError
-        return s
-    }
-    guard let d = arr.first else {
+    guard let io = litraManager.firstDevice() else {
         s.availability = .noDevice
         return s
     }
-    guard let isOn = d["is_on"] as? Bool,
-          let lumen = d["brightness_in_lumen"] as? Int,
-          let kelvin = d["temperature_in_kelvin"] as? Int else {
-        NSLog("GlowBar: unexpected litra JSON shape: \(result.stdout)")
-        s.availability = .cliError
+    s.deviceName = io.type.name
+    s.minLumen = io.type.minLumen
+    s.maxLumen = io.type.maxLumen
+    s.minTemp = io.type.minKelvin
+    s.maxTemp = io.type.maxKelvin
+    guard let isOn = io.isOn(),
+          let lumen = io.brightnessLumen(),
+          let kelvin = io.temperatureKelvin() else {
+        NSLog("GlowBar: device present but not answering queries")
+        s.availability = .hidError
         return s
     }
     s.availability = .ok
     s.isOn = isOn
     s.brightnessLumen = lumen
     s.temperature = kelvin
-    s.minLumen = d["minimum_brightness_in_lumen"] as? Int ?? 20
-    s.maxLumen = d["maximum_brightness_in_lumen"] as? Int ?? 250
-    s.minTemp = d["minimum_temperature_in_kelvin"] as? Int ?? 2700
-    s.maxTemp = d["maximum_temperature_in_kelvin"] as? Int ?? 6500
     return s
 }
+
+// MARK: - App delegate
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
@@ -166,7 +302,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         switch state.availability {
         case .ok: name = state.isOn ? "lightbulb.fill" : "lightbulb"
         case .noDevice: name = "lightbulb.slash"
-        case .cliMissing, .cliError: name = "exclamationmark.triangle"
+        case .hidError: name = "exclamationmark.triangle"
         }
         let img = NSImage(systemSymbolName: name, accessibilityDescription: "GlowBar")
         img?.isTemplate = true
@@ -186,10 +322,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func toggleLight() {
         queue.async {
-            let result = litra(["toggle"])
+            var ok = false
+            if let io = litraManager.firstDevice(), let isOn = io.isOn() {
+                ok = io.setOn(!isOn)
+            }
             let s = fetchState()
             DispatchQueue.main.async {
-                if !result.succeeded { NSSound.beep() }
+                if !ok { NSSound.beep() }
                 self.state = s
                 self.updateIcon()
             }
@@ -199,7 +338,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Menu
 
     func showMenu() {
-        // Build from cached state so a slow/hung CLI can't block the main
+        // Build from cached state so a wedged device can't block the main
         // thread; the async refresh corrects the icon and next open.
         let menu = buildMenu()
         statusItem.menu = menu
@@ -212,19 +351,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
 
         switch state.availability {
-        case .cliMissing:
-            addDisabled(menu, "litra CLI not found")
-            addDisabled(menu, "Install it with: brew install litra")
-            addCheckAgain(menu)
-        case .cliError:
-            addDisabled(menu, "litra CLI failed \u{2014} see Console logs")
-            addCheckAgain(menu)
         case .noDevice:
             addDisabled(menu, "No Litra device found")
             addCheckAgain(menu)
+        case .hidError:
+            addDisabled(menu, "Light isn't answering \u{2014} try replugging it")
+            addCheckAgain(menu)
         case .ok:
             let header = NSMenuItem(
-                title: "Litra Glow \u{2022} \(state.isOn ? "On" : "Off") \u{2022} \(state.brightnessPct)% \u{2022} \(state.temperature)K",
+                title: "\(state.deviceName) \u{2022} \(state.isOn ? "On" : "Off") \u{2022} \(state.brightnessPct)% \u{2022} \(state.temperature)K",
                 action: nil, keyEquivalent: "")
             header.isEnabled = false
             menu.addItem(header)
@@ -326,12 +461,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func refreshClicked() { refresh() }
 
-    func runAndRefresh(_ args: [String]) {
+    func runAndRefresh(_ operation: @escaping (DeviceIO) -> Bool) {
         queue.async {
-            let result = litra(args)
+            let ok = litraManager.firstDevice().map(operation) ?? false
             let s = fetchState()
             DispatchQueue.main.async {
-                if !result.succeeded { NSSound.beep() }
+                if !ok { NSSound.beep() }
                 self.state = s
                 self.updateIcon()
             }
@@ -339,27 +474,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func brightnessChanged(_ sender: NSSlider) {
-        let pct = Int(sender.doubleValue.rounded())
-        runAndRefresh(["brightness", "--percentage", String(pct)])
+        let pct = sender.doubleValue / 100
+        runAndRefresh { io in
+            let lumen = io.type.minLumen + Int((Double(io.type.maxLumen - io.type.minLumen) * pct).rounded())
+            return io.setBrightnessLumen(lumen)
+        }
     }
 
     @objc func temperatureChanged(_ sender: NSSlider) {
         let kelvin = Int((sender.doubleValue / 100).rounded()) * 100
-        runAndRefresh(["temperature", "--value", String(kelvin)])
+        runAndRefresh { io in io.setTemperatureKelvin(kelvin) }
     }
 
     @objc func presetClicked(_ sender: NSMenuItem) {
         let kelvin = sender.tag
-        queue.async {
-            let tempResult = litra(["temperature", "--value", String(kelvin)])
-            // Presets always ensure the light is on; `litra on` is idempotent.
-            let onResult = litra(["on"])
-            let s = fetchState()
-            DispatchQueue.main.async {
-                if !tempResult.succeeded || !onResult.succeeded { NSSound.beep() }
-                self.state = s
-                self.updateIcon()
-            }
+        // Presets always ensure the light is on.
+        runAndRefresh { io in
+            let tempOK = io.setTemperatureKelvin(kelvin)
+            let onOK = io.setOn(true)
+            return tempOK && onOK
         }
     }
 

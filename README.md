@@ -16,7 +16,7 @@ The Litra Glow is a great little light with one annoying catch: out of the box, 
 
 ## What You Get
 
-A tiny native Swift app (one source file, no dependencies) that lives in your menu bar:
+A tiny native Swift app (one source file, zero dependencies, talks USB HID directly) that lives in your menu bar:
 
 - **Left-click the bulb** to toggle the light on or off instantly
 - **Right-click** for the controls:
@@ -30,13 +30,7 @@ A tiny native Swift app (one source file, no dependencies) that lives in your me
 
 ## Install
 
-GlowBar drives the light through the excellent [litra](https://github.com/timrogers/litra-rs) CLI, so install that first:
-
-```bash
-brew install litra
-```
-
-You'll also need the Xcode Command Line Tools to build (`xcode-select --install` if you don't have them). Works on Apple Silicon and Intel; GlowBar finds the litra CLI in either Homebrew location.
+GlowBar talks to the light directly over USB. No CLI, no Homebrew, no drivers, nothing else to install.
 
 ### Option 1: Download a release
 
@@ -47,6 +41,8 @@ xattr -dr com.apple.quarantine /Applications/GlowBar.app
 ```
 
 ### Option 2: Build from source
+
+You'll need the Xcode Command Line Tools (`xcode-select --install` if you don't have them). Then:
 
 ```bash
 git clone https://github.com/drewburchfield/glowbar.git
@@ -60,13 +56,13 @@ That's it. Look for the bulb in your menu bar.
 
 ## How It Works
 
-GlowBar is a single-file AppKit app (`src/main.swift`) that shells out to the `litra` CLI, which talks to the light directly over USB HID. State is polled every 15 seconds and refreshed on every interaction, so the icon stays accurate even if you change the light some other way (physical button, Raycast, another tool).
+GlowBar is a single-file AppKit app (`src/main.swift`) with a built-in IOKit HID driver for the Litra protocol: each command is a 20-byte USB HID report, and reads are a query report followed by a reply. State is polled every 15 seconds and refreshed on every interaction, so the icon stays accurate even if you change the light some other way (physical button, another tool).
 
-Works with the Litra Glow. The Litra Beam and Beam LX use the same CLI, so they will likely work too, but I've only tested the Glow.
+Works with the Litra Glow (tested). The Litra Beam and Beam LX speak the same protocol and are detected with their correct brightness ranges, but I've only tested the Glow.
 
 ## Credits
 
-- [timrogers/litra-rs](https://github.com/timrogers/litra-rs) does the actual USB heavy lifting. GlowBar is just a friendly button on top of it.
+- The HID protocol implementation is ported from [timrogers/litra-rs](https://github.com/timrogers/litra-rs) (MIT), which did the real reverse-engineering work. GlowBar is a friendly native button on top of that knowledge.
 
 ## License
 
