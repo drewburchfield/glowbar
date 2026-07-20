@@ -8,6 +8,8 @@ A one-click menu bar switch for the Logitech Litra Glow. No Logitech Options+ re
 
 If you bought a Litra Glow and just want to turn it on and off without running Logitech's software in the background, this is for you.
 
+<p align="center"><img src="assets/menu-screenshot.png" width="340" alt="GlowBar menu with brightness and temperature sliders and presets"></p>
+
 ## The Problem
 
 The Litra Glow is a great little light with one annoying catch: out of the box, software control means installing Logitech Options+, a heavyweight always-running app, just to click one button. The light itself speaks plain USB HID and doesn't need any of that.
@@ -22,6 +24,7 @@ A tiny native Swift app (one source file, no dependencies) that lives in your me
   - Color temperature slider (2700K to 6500K)
   - One-click presets: Warm, Neutral, Daylight, Cool
   - Launch at Login
+  - Check for Updates (compares against the latest GitHub release)
 - The bulb icon fills in when the light is on, so you can see state at a glance
 - No Dock icon, no background bloat, next to zero CPU
 
@@ -30,10 +33,20 @@ A tiny native Swift app (one source file, no dependencies) that lives in your me
 GlowBar drives the light through the excellent [litra](https://github.com/timrogers/litra-rs) CLI, so install that first:
 
 ```bash
-brew install timrogers/tap/litra
+brew install litra
 ```
 
-Then build and install GlowBar:
+You'll also need the Xcode Command Line Tools to build (`xcode-select --install` if you don't have them). Works on Apple Silicon and Intel; GlowBar finds the litra CLI in either Homebrew location.
+
+### Option 1: Download a release
+
+Grab `GlowBar.app.zip` from the [latest release](https://github.com/drewburchfield/glowbar/releases/latest), unzip, and drag GlowBar.app to /Applications. The app is ad-hoc signed (not notarized), so on first launch right-click it and choose Open, or clear quarantine with:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/GlowBar.app
+```
+
+### Option 2: Build from source
 
 ```bash
 git clone https://github.com/drewburchfield/glowbar.git
