@@ -266,6 +266,25 @@ func fetchState() -> LitraState {
     return s
 }
 
+// MARK: - Menu slider
+
+final class MenuSlider: NSSlider {
+    var updateReadout: ((String) -> Void)?
+    private(set) var isTrackingMouse = false
+
+    override func mouseDown(with event: NSEvent) {
+        let startValue = doubleValue
+        isTrackingMouse = true
+        super.mouseDown(with: event)
+        isTrackingMouse = false
+
+        // Continuous actions update the menu during the drag. Apply only the final value.
+        if doubleValue != startValue {
+            sendAction(action, to: target)
+        }
+    }
+}
+
 // MARK: - App delegate
 
 class AppDelegate: NSObject, NSApplicationDelegate {
@@ -358,9 +377,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             addDisabled(menu, "Light isn't answering \u{2014} try replugging it")
             addCheckAgain(menu)
         case .ok:
-            let header = NSMenuItem(
-                title: "\(state.deviceName) \u{2022} \(state.isOn ? "On" : "Off") \u{2022} \(state.brightnessPct)% \u{2022} \(state.temperature)K",
-                action: nil, keyEquivalent: "")
+            let header = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+            let deviceStatus = "\(state.deviceName) \u{2022} \(state.isOn ? "On" : "Off")"
+            var brightnessText = "\(state.brightnessPct)%"
+            var temperatureText = "\(state.temperature)K"
+            func updateHeader() {
+                header.title = "\(deviceStatus) \u{2022} \(brightnessText) \u{2022} \(temperatureText)"
+            }
+            updateHeader()
             header.isEnabled = false
             menu.addItem(header)
 
@@ -374,12 +398,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(sliderItem(
                 label: "Brightness", valueText: "\(state.brightnessPct)%",
                 min: 0, max: 100, value: Double(state.brightnessPct),
-                action: #selector(brightnessChanged)))
+                action: #selector(brightnessChanged)) { valueText in
+                brightnessText = valueText
+                updateHeader()
+            })
             menu.addItem(sliderItem(
                 label: "Temperature", valueText: "\(state.temperature)K",
                 min: Double(state.minTemp), max: Double(state.maxTemp),
                 value: Double(state.temperature),
-                action: #selector(temperatureChanged)))
+                action: #selector(temperatureChanged)) { valueText in
+                temperatureText = valueText
+                updateHeader()
+            })
 
             menu.addItem(.separator())
             for (name, kelvin) in [("Warm", 2700), ("Neutral", 4000), ("Daylight", 5600), ("Cool", 6500)] {
@@ -430,7 +460,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func sliderItem(label: String, valueText: String, min: Double, max: Double,
-                    value: Double, action: Selector) -> NSMenuItem {
+                    value: Double, action: Selector,
+                    updateHeader: @escaping (String) -> Void) -> NSMenuItem {
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 250, height: 48))
 
         let title = NSTextField(labelWithString: label.uppercased())
@@ -446,10 +477,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         val.frame = NSRect(x: 150, y: 28, width: 86, height: 14)
         container.addSubview(val)
 
-        let slider = NSSlider(value: value, minValue: min, maxValue: max,
-                              target: self, action: action)
+        let slider = MenuSlider(value: value, minValue: min, maxValue: max,
+                                target: self, action: action)
         slider.frame = NSRect(x: 12, y: 4, width: 226, height: 22)
-        slider.isContinuous = false
+        slider.isContinuous = true
+        slider.updateReadout = { valueText in
+            guard val.stringValue != valueText else { return }
+            val.stringValue = valueText
+            updateHeader(valueText)
+        }
         container.addSubview(slider)
 
         let item = NSMenuItem()
@@ -473,7 +509,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc func brightnessChanged(_ sender: NSSlider) {
+    @objc func brightnessChanged(_ sender: MenuSlider) {
+        sender.updateReadout?("\(Int(sender.doubleValue.rounded()))%")
+        guard !sender.isTrackingMouse else { return }
         let pct = sender.doubleValue / 100
         runAndRefresh { io in
             let lumen = io.type.minLumen + Int((Double(io.type.maxLumen - io.type.minLumen) * pct).rounded())
@@ -481,8 +519,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc func temperatureChanged(_ sender: NSSlider) {
+    @objc func temperatureChanged(_ sender: MenuSlider) {
         let kelvin = Int((sender.doubleValue / 100).rounded()) * 100
+        sender.updateReadout?("\(kelvin)K")
+        guard !sender.isTrackingMouse else { return }
         runAndRefresh { io in io.setTemperatureKelvin(kelvin) }
     }
 
