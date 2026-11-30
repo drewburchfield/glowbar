@@ -470,7 +470,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 action: #selector(toggleLight), keyEquivalent: "t")
             toggle.target = self
             menu.addItem(toggle)
+        }
 
+        let followCamera = NSMenuItem(title: "Follow Camera", action: #selector(toggleFollowCamera), keyEquivalent: "")
+        followCamera.target = self
+        followCamera.state = UserDefaults.standard.bool(forKey: followCameraKey) ? .on : .off
+        menu.addItem(followCamera)
+
+        if state.availability == .ok {
             menu.addItem(.separator())
             menu.addItem(sliderItem(
                 label: "Brightness", valueText: "\(state.brightnessPct)%",
@@ -493,11 +500,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         menu.addItem(.separator())
-
-        let followCamera = NSMenuItem(title: "Follow Camera", action: #selector(toggleFollowCamera), keyEquivalent: "")
-        followCamera.target = self
-        followCamera.state = UserDefaults.standard.bool(forKey: followCameraKey) ? .on : .off
-        menu.addItem(followCamera)
 
         let updates = NSMenuItem(title: "Check for Updates\u{2026}", action: #selector(checkForUpdates), keyEquivalent: "")
         updates.target = self
