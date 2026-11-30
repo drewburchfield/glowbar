@@ -23,6 +23,7 @@ A tiny native Swift app (one source file, zero dependencies, talks USB HID direc
   - Brightness slider
   - Color temperature slider (2700K to 6500K)
   - One-click presets: Warm, Neutral, Daylight, Cool
+  - Follow Camera
   - Launch at Login
   - Check for Updates (compares against the latest GitHub release)
 - The bulb icon fills in when the light is on, so you can see state at a glance
@@ -53,6 +54,12 @@ open /Applications/GlowBar.app
 ```
 
 That's it. Look for the bulb in your menu bar.
+
+## Follow Camera
+
+Right-click the bulb and enable **Follow Camera** to turn the light on when a camera starts and off when the last camera stops. GlowBar checks camera activity once a second without opening a camera feed. A video preview can switch the light on, and the light stays on while an app keeps its camera stream open.
+
+You can still use the bulb to switch the light manually. GlowBar next changes it when camera activity changes.
 
 ## How It Works
 

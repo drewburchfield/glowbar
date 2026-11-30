@@ -1,4 +1,5 @@
 import AppKit
+import CoreMediaIO
 import IOKit.hid
 import ServiceManagement
 
@@ -266,12 +267,69 @@ func fetchState() -> LitraState {
     return s
 }
 
+// MARK: - Camera activity
+
+func isCameraRunning() -> Bool? {
+    let system = CMIOObjectID(kCMIOObjectSystemObject)
+    var devicesAddress = CMIOObjectPropertyAddress(
+        mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
+        mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+        mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain))
+    var size: UInt32 = 0
+    guard CMIOObjectGetPropertyDataSize(system, &devicesAddress, 0, nil, &size) == noErr else {
+        return nil
+    }
+    if size == 0 { return false }
+
+    let deviceSize = MemoryLayout<CMIODeviceID>.stride
+    guard Int(size).isMultiple(of: deviceSize) else { return nil }
+    var devices = [CMIODeviceID](repeating: 0, count: Int(size) / deviceSize)
+    var sizeUsed: UInt32 = 0
+    let status = devices.withUnsafeMutableBytes { buffer in
+        CMIOObjectGetPropertyData(system, &devicesAddress, 0, nil,
+                                  UInt32(buffer.count), &sizeUsed, buffer.baseAddress!)
+    }
+    guard status == noErr, Int(sizeUsed).isMultiple(of: deviceSize) else { return nil }
+
+    var inputStreams = CMIOObjectPropertyAddress(
+        mSelector: CMIOObjectPropertySelector(kCMIODevicePropertyStreams),
+        mScope: CMIOObjectPropertyScope(kCMIODevicePropertyScopeInput),
+        mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain))
+    var running = CMIOObjectPropertyAddress(
+        mSelector: CMIOObjectPropertySelector(kCMIODevicePropertyDeviceIsRunningSomewhere),
+        mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+        mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain))
+    var unreadable = false
+    for device in devices.prefix(Int(sizeUsed) / deviceSize) {
+        guard CMIOObjectGetPropertyDataSize(device, &inputStreams, 0, nil, &size) == noErr else {
+            unreadable = true
+            continue
+        }
+        guard size > 0, CMIOObjectHasProperty(device, &running) else { continue }
+        var active: UInt32 = 0
+        var activeSize: UInt32 = 0
+        guard CMIOObjectGetPropertyData(device, &running, 0, nil,
+                                        UInt32(MemoryLayout.size(ofValue: active)), &activeSize, &active) == noErr,
+              activeSize == MemoryLayout.size(ofValue: active) else {
+            unreadable = true
+            continue
+        }
+        if active != 0 { return true }
+    }
+    return unreadable ? nil : false
+}
+
 // MARK: - App delegate
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     var state = LitraState()
     let queue = DispatchQueue(label: "glowbar.litra")
+    private let followCameraKey = "followCamera"
+    // Accessed on the Litra queue alongside manual power commands.
+    private var cameraTimer: DispatchSourceTimer?
+    private var cameraWasRunning: Bool?
+    private var pendingCameraPower: Bool?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -282,6 +340,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             button.toolTip = "GlowBar: click to toggle, right-click for controls"
         }
         refresh()
+        if UserDefaults.standard.bool(forKey: followCameraKey) {
+            setCameraMonitoring(true)
+        }
         Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             self?.refresh()
         }
@@ -326,6 +387,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if let io = litraManager.firstDevice(), let isOn = io.isOn() {
                 ok = io.setOn(!isOn)
             }
+            if ok { self.pendingCameraPower = nil }
             let s = fetchState()
             DispatchQueue.main.async {
                 if !ok { NSSound.beep() }
@@ -333,6 +395,45 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.updateIcon()
             }
         }
+    }
+
+    private func setCameraMonitoring(_ enabled: Bool) {
+        queue.async { [self] in
+            self.cameraTimer?.cancel()
+            self.cameraTimer = nil
+            self.cameraWasRunning = nil
+            self.pendingCameraPower = nil
+            guard enabled else { return }
+
+            let timer = DispatchSource.makeTimerSource(queue: self.queue)
+            timer.schedule(deadline: .now(), repeating: .seconds(1), leeway: .milliseconds(100))
+            timer.setEventHandler { [weak self] in self?.checkCamera() }
+            self.cameraTimer = timer
+            timer.resume()
+        }
+    }
+
+    private func checkCamera() {
+        guard let running = isCameraRunning() else { return }
+        if running != cameraWasRunning {
+            // Leave an already idle camera alone when monitoring starts.
+            if running || cameraWasRunning == true { pendingCameraPower = running }
+            cameraWasRunning = running
+        }
+        guard let power = pendingCameraPower,
+              let io = litraManager.firstDevice(), io.setOn(power) else { return }
+        pendingCameraPower = nil
+        let s = fetchState()
+        DispatchQueue.main.async {
+            self.state = s
+            self.updateIcon()
+        }
+    }
+
+    @objc func toggleFollowCamera() {
+        let enabled = !UserDefaults.standard.bool(forKey: followCameraKey)
+        UserDefaults.standard.set(enabled, forKey: followCameraKey)
+        setCameraMonitoring(enabled)
     }
 
     // MARK: - Menu
@@ -369,7 +470,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 action: #selector(toggleLight), keyEquivalent: "t")
             toggle.target = self
             menu.addItem(toggle)
+        }
 
+        let followCamera = NSMenuItem(title: "Follow Camera", action: #selector(toggleFollowCamera), keyEquivalent: "")
+        followCamera.target = self
+        followCamera.state = UserDefaults.standard.bool(forKey: followCameraKey) ? .on : .off
+        menu.addItem(followCamera)
+
+        if state.availability == .ok {
             menu.addItem(.separator())
             menu.addItem(sliderItem(
                 label: "Brightness", valueText: "\(state.brightnessPct)%",
@@ -461,9 +569,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func refreshClicked() { refresh() }
 
-    func runAndRefresh(_ operation: @escaping (DeviceIO) -> Bool) {
+    func runAndRefresh(changesPower: Bool = false, _ operation: @escaping (DeviceIO) -> Bool) {
         queue.async {
             let ok = litraManager.firstDevice().map(operation) ?? false
+            if changesPower && ok { self.pendingCameraPower = nil }
             let s = fetchState()
             DispatchQueue.main.async {
                 if !ok { NSSound.beep() }
@@ -489,7 +598,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func presetClicked(_ sender: NSMenuItem) {
         let kelvin = sender.tag
         // Presets always ensure the light is on.
-        runAndRefresh { io in
+        runAndRefresh(changesPower: true) { io in
             let tempOK = io.setTemperatureKelvin(kelvin)
             let onOK = io.setOn(true)
             return tempOK && onOK
